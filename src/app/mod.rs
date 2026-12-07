@@ -98,6 +98,16 @@ impl CeleryBuilder {
         self
     }
 
+    /// Replace the broker builder that was derived from the broker URL.
+    ///
+    /// Use this to tune broker-specific settings (for example the Redis visibility
+    /// timeout) without going through the URL or process-wide environment variables,
+    /// which would make parallel tests and multi-broker processes interfere.
+    pub fn broker_builder(mut self, broker_builder: Box<dyn BrokerBuilder>) -> Self {
+        self.config.broker_builder = broker_builder;
+        self
+    }
+
     /// Set the prefetch count. The default value depends on the broker implementation,
     /// but it's recommended that you always set this to a value that works best
     /// for your application.

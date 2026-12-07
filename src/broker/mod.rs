@@ -33,6 +33,15 @@ pub trait Delivery: TryDeserializeMessage + Send + Sync + std::fmt::Debug {
     ) -> Result<(), BrokerError>;
     async fn remove(&self) -> Result<(), BrokerError>;
     async fn ack(&self) -> Result<(), BrokerError>;
+
+    /// Claim the right to return this delivery's prefetch slot, at most once.
+    ///
+    /// The app may ack, retry and ack again for the same delivery (early ACK followed by
+    /// a retry). Brokers that track in-flight counts must not decrement twice; returning
+    /// `false` means the slot was already returned.
+    fn take_pending_slot(&self) -> bool {
+        true
+    }
 }
 
 /// The error type of an unsuccessful delivery.
