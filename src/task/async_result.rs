@@ -69,13 +69,7 @@ impl AsyncResult {
                     return Ok(serde_json::from_value(value)?);
                 }
                 TaskState::Failure => {
-                    let message = meta
-                        .meta
-                        .as_ref()
-                        .and_then(|meta| meta.get("exc_message"))
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                        .or_else(|| meta.result.and_then(|r| r.as_str().map(|s| s.to_string())))
+                    let message = crate::backend::failure_message(&meta)
                         .unwrap_or_else(|| "task failed".into());
                     return Err(BackendError::TaskFailed(message));
                 }
@@ -190,5 +184,62 @@ mod tests {
         let value: serde_json::Value = result.get(Some(Duration::from_secs(1))).await.unwrap();
         assert_eq!(value, serde_json::json!({"value": 10}));
         handle.await.unwrap();
+    }
+
+    /// Failure results written by this crate must surface the message, not a
+    /// serde error about a string where a mapping was expected.
+    #[tokio::test]
+    async fn get_reports_failure_message_from_celery_dict() {
+        let backend = MockBackend::new();
+        backend
+            .store_task_meta(TaskMeta::failure(
+                "f1",
+                &crate::error::TaskError::ExpectedError("expected boom".into()),
+            ))
+            .await
+            .unwrap();
+
+        let result = AsyncResult::with_backend("f1", Some(backend as Arc<_>));
+        let err = result
+            .get::<serde_json::Value>(Some(Duration::from_secs(1)))
+            .await
+            .expect_err("failure state must not resolve");
+        match err {
+            BackendError::TaskFailed(message) => assert_eq!(message, "expected boom"),
+            other => panic!("unexpected error: {:?}", other),
+        }
+    }
+
+    /// Metadata already stored by older celery-rs releases must stay readable.
+    #[tokio::test]
+    async fn get_reports_failure_message_from_legacy_meta() {
+        let backend = MockBackend::new();
+        backend
+            .store_task_meta(TaskMeta {
+                task_id: "f2".into(),
+                status: TaskState::Failure,
+                result: Some(serde_json::json!("task raised unexpected error: old boom")),
+                traceback: None,
+                children: vec![],
+                date_done: None,
+                retries: None,
+                eta: None,
+                meta: Some(serde_json::json!({
+                    "exc_type": "UnexpectedError",
+                    "exc_message": "old boom",
+                })),
+            })
+            .await
+            .unwrap();
+
+        let result = AsyncResult::with_backend("f2", Some(backend as Arc<_>));
+        let err = result
+            .get::<serde_json::Value>(Some(Duration::from_secs(1)))
+            .await
+            .expect_err("failure state must not resolve");
+        match err {
+            BackendError::TaskFailed(message) => assert_eq!(message, "old boom"),
+            other => panic!("unexpected error: {:?}", other),
+        }
     }
 }
