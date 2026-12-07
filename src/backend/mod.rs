@@ -115,19 +115,29 @@ impl TaskMeta {
             TaskError::Retry(_) => ("Retry", "task retry requested".into()),
         };
 
+        // Celery keeps the exception itself under `result`: Python's
+        // `BaseBackend.exception_to_python` (called by `meta_from_decoded` for
+        // every EXCEPTION_STATE) expects a mapping with `exc_type` and
+        // `exc_message`, otherwise it tries `dict("<a string>")` and raises
+        // `ValueError: dictionary update sequence element #0 has length 1`.
+        //
+        // `exc_module` is intentionally omitted: the Rust error variants have no
+        // Python counterpart, so Python falls back to
+        // `create_exception_cls(exc_type, celery.exceptions.__name__)`.
+        // `meta` stays `None` to keep the payload Celery-compatible.
         Self {
             task_id: task_id.into(),
             status: TaskState::Failure,
-            result: Some(Value::String(error.to_string())),
+            result: Some(json!({
+                "exc_type": exc_type,
+                "exc_message": exc_message,
+            })),
             traceback: None,
             children: Vec::new(),
             date_done: Some(Utc::now()),
             retries: None,
             eta: None,
-            meta: Some(json!({
-                "exc_type": exc_type,
-                "exc_message": exc_message,
-            })),
+            meta: None,
         }
     }
 
@@ -158,6 +168,35 @@ pub trait ResultBackend: Send + Sync {
     async fn forget(&self, task_id: &str) -> Result<(), BackendError>;
 }
 
+/// Best-effort human-readable failure message.
+///
+/// Understands both the Celery-compatible shape written by this crate
+/// (exception dict under `result`) and metadata written by older celery-rs
+/// releases (plain string `result` plus `meta.exc_message`), so results that
+/// are already in Redis stay readable after the shape change.
+pub(crate) fn failure_message(meta: &TaskMeta) -> Option<String> {
+    if let Some(msg) = meta
+        .result
+        .as_ref()
+        .and_then(|value| value.get("exc_message"))
+        .and_then(Value::as_str)
+    {
+        return Some(msg.to_string());
+    }
+    if let Some(msg) = meta
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("exc_message"))
+        .and_then(Value::as_str)
+    {
+        return Some(msg.to_string());
+    }
+    meta.result
+        .as_ref()
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,11 +212,80 @@ mod tests {
     }
 
     #[test]
-    fn failure_meta_has_message() {
+    fn failure_meta_encodes_celery_exception_dict() {
         let err = TaskError::ExpectedError("boom".into());
         let meta = TaskMeta::failure("xyz", &err);
         assert_eq!(meta.status, TaskState::Failure);
-        assert_eq!(meta.result, Some(Value::String(err.to_string())));
-        assert!(meta.meta.is_some());
+        assert_eq!(
+            meta.result,
+            Some(json!({
+                "exc_type": "ExpectedError",
+                "exc_message": "boom",
+            }))
+        );
+        assert_eq!(meta.meta, None);
+    }
+
+    /// The exact shape Python's `BaseBackend.exception_to_python` consumes:
+    /// `result` is a mapping with a string `exc_type` and an `exc_message`.
+    #[test]
+    fn failure_meta_matches_python_exception_contract() {
+        for (err, expected_type, expected_message) in [
+            (
+                TaskError::ExpectedError("expected boom".into()),
+                "ExpectedError",
+                "expected boom",
+            ),
+            (
+                TaskError::UnexpectedError("unexpected boom".into()),
+                "UnexpectedError",
+                "unexpected boom",
+            ),
+            (TaskError::TimeoutError, "TimeoutError", "task timed out"),
+        ] {
+            let meta = TaskMeta::failure("abc", &err);
+            let result = meta.result.expect("failure meta must carry a result");
+            let obj = result
+                .as_object()
+                .expect("celery requires `result` to be a mapping");
+            assert_eq!(
+                obj.get("exc_type").and_then(Value::as_str),
+                Some(expected_type)
+            );
+            assert_eq!(
+                obj.get("exc_message").and_then(Value::as_str),
+                Some(expected_message)
+            );
+            // Only present when the error maps to a real Python module; Rust
+            // error variants have none and Python falls back gracefully.
+            assert!(obj.get("exc_module").is_none());
+        }
+    }
+
+    /// Reading must keep working for both the new Celery dict and metadata
+    /// written by older celery-rs releases (plain string + `meta`).
+    #[test]
+    fn failure_message_reads_both_shapes() {
+        let err = TaskError::UnexpectedError("bounded boom".into());
+        let new_meta = TaskMeta::failure("t1", &err);
+        assert_eq!(failure_message(&new_meta).as_deref(), Some("bounded boom"));
+
+        let legacy = TaskMeta {
+            task_id: "t2".into(),
+            status: TaskState::Failure,
+            result: Some(Value::String(
+                "task raised unexpected error: old boom".into(),
+            )),
+            traceback: None,
+            children: Vec::new(),
+            date_done: None,
+            retries: None,
+            eta: None,
+            meta: Some(json!({
+                "exc_type": "UnexpectedError",
+                "exc_message": "old boom",
+            })),
+        };
+        assert_eq!(failure_message(&legacy).as_deref(), Some("old boom"));
     }
 }
